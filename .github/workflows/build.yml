@@ -1,4 +1,6 @@
-name: Build Flutter APK (Fallback Worker)
+
+name: Build Flutter APK (Stable Worker)
+
 run-name: "build-${{ github.event.inputs.jobId }}"
 
 on:
@@ -7,54 +9,146 @@ on:
       jobId:
         description: 'Job ID from Bot'
         required: true
+        type: string
       userId:
         description: 'User ID'
         required: true
+        type: string
       payload:
         description: 'Build Payload (JSON)'
         required: true
+        type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: flutter-build-${{ github.event.inputs.jobId }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
+
     steps:
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
-          distribution: 'zulu'
+          distribution: zulu
           java-version: '17'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.38.0'
-          channel: 'stable'
+          flutter-version: '3.50.2'
+          channel: stable
           cache: true
+
+      - name: Verify Environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter --version
+          dart --version
+          java -version
 
       - name: Prepare Project
         env:
           GH_TOKEN: ${{ github.token }}
           PAYLOAD: ${{ github.event.inputs.payload }}
+        shell: bash
         run: |
-          set -e
-          echo "$PAYLOAD" > payload.json
+          set -euo pipefail
+
+          printf '%s' "$PAYLOAD" > payload.json
+
+          jq -e 'type == "object"' payload.json >/dev/null
+
           ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
           TAG=$(jq -r '.tag // empty' payload.json)
           BUILD_TYPE=$(jq -r '.buildType // "release"' payload.json)
-          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
-          [ -z "$ASSET_URL" ] && { echo "::error::Tidak ada url di payload"; exit 1; }
-          mkdir -p project
-          if ! curl -fsSL -o project.zip "$ASSET_URL"; then
-            gh release download "$TAG" --pattern "*.zip" --output project.zip --clobber
+
+          BUILD_TYPE=$(echo "$BUILD_TYPE" | tr '[:upper:]' '[:lower:]')
+
+          if [[ "$BUILD_TYPE" != "debug" && "$BUILD_TYPE" != "release" ]]; then
+            echo "::error::Build type harus debug atau release"
+            exit 1
           fi
+
+          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+
+          if [[ -z "$ASSET_URL" ]]; then
+            echo "::error::URL ZIP tidak ditemukan"
+            exit 1
+          fi
+
+          mkdir -p project
+
+          DOWNLOADED=false
+
+          if curl -fL --retry 3 \
+            --connect-timeout 30 \
+            --max-time 600 \
+            -o project.zip "$ASSET_URL"; then
+            DOWNLOADED=true
+          fi
+
+          if [[ "$DOWNLOADED" != "true" ]]; then
+            if [[ -z "$TAG" ]]; then
+              echo "::error::Download gagal dan tag release kosong"
+              exit 1
+            fi
+
+            gh release download "$TAG" \
+              --pattern "*.zip" \
+              --output project.zip \
+              --clobber
+          fi
+
+          unzip -tq project.zip
           unzip -q project.zip -d project
-          PUBSPEC=$(find project -maxdepth 5 -type f -name pubspec.yaml | head -n 1)
-          [ -z "$PUBSPEC" ] && { echo "::error::pubspec.yaml tidak ditemukan"; exit 1; }
-          echo "PROJECT_ROOT=$(dirname "$PUBSPEC")" >> "$GITHUB_ENV"
+
+          echo "=== PUBSPEC TERDETEKSI ==="
+          find project -type f -name pubspec.yaml -print
+
+          echo "=== MENCARI ROOT FLUTTER ==="
+
+          mapfile -d '' MAIN_FILES < <(
+            find project -type f -path '*/lib/main.dart' -print0
+          )
+
+          PROJECT_ROOT=""
+
+          for MAIN_FILE in "${MAIN_FILES[@]}"; do
+            CANDIDATE="${MAIN_FILE%/lib/main.dart}"
+
+            if [[ -f "$CANDIDATE/pubspec.yaml" ]] &&
+               [[ -d "$CANDIDATE/android/app" ]]; then
+              PROJECT_ROOT="$CANDIDATE"
+              break
+            fi
+          done
+
+          if [[ -z "$PROJECT_ROOT" ]]; then
+            echo "::error::Root project Flutter tidak ditemukan"
+
+            echo "=== PUBSPEC ==="
+            find project -type f -name pubspec.yaml -print
+
+            echo "=== MAIN DART ==="
+            find project -type f -name main.dart -print
+
+            exit 1
+          fi
+
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+
+          echo "=== ROOT PROJECT ==="
+          echo "$PROJECT_ROOT"
+
+          ls -la "$PROJECT_ROOT"
+          ls -la "$PROJECT_ROOT/lib"
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -66,41 +160,147 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-
 
-      - name: Tune Gradle
+      - name: Verify Flutter Project
+        shell: bash
         run: |
-          GP="$PROJECT_ROOT/android/gradle.properties"
-          mkdir -p "$PROJECT_ROOT/android"
-          echo "" >> "$GP"
-          cat >> "$GP" <<'EOF'
-          org.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8
-          org.gradle.parallel=true
-          org.gradle.caching=true
-          org.gradle.vfs.watch=false
-          kotlin.incremental=false
-          EOF
+          set -euo pipefail
+
+          cd "$PROJECT_ROOT"
+
+          test -f pubspec.yaml
+          test -f lib/main.dart
+          test -f android/app/build.gradle.kts -o -f android/app/build.gradle
+
+          echo "=== PUBSPEC ==="
+          sed -n '1,100p' pubspec.yaml
+
+          echo "=== ANDROID GRADLE ==="
+          find android -maxdepth 4 \
+            \( -name "*.gradle" -o -name "*.gradle.kts" -o -name "gradle-wrapper.properties" \) \
+            -print
+
+      - name: Resolve Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_ROOT"
+
+          flutter config --no-analytics
+
+          flutter pub get
+
+      - name: Upgrade Gradle Wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WRAPPER="$PROJECT_ROOT/android/gradle/wrapper/gradle-wrapper.properties"
+
+          if [[ ! -f "$WRAPPER" ]]; then
+            echo "::error::Gradle wrapper tidak ditemukan"
+            exit 1
+          fi
+
+          echo "=== GRADLE SEBELUM UPDATE ==="
+          cat "$WRAPPER"
+
+          sed -i -E \
+            's#gradle-[0-9][^/]*-(all|bin)\.zip#gradle-9.3.1-bin.zip#' \
+            "$WRAPPER"
+
+          if ! grep -q 'gradle-9.3.1-bin.zip' "$WRAPPER"; then
+            echo "::error::Gagal mengubah Gradle Wrapper"
+            exit 1
+          fi
+
+          echo "=== GRADLE SETELAH UPDATE ==="
+          cat "$WRAPPER"
+
+          cd "$PROJECT_ROOT/android"
+
+          chmod +x gradlew
+
+          ./gradlew --version
 
       - name: Build APK
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
+
           cd "$PROJECT_ROOT"
-          flutter config --no-analytics >/dev/null
-          flutter pub get
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            flutter build apk --debug --no-pub --target-platform android-arm64
+
+          echo "=== BUILD TYPE: $BUILD_TYPE ==="
+
+          if [[ "$BUILD_TYPE" == "debug" ]]; then
+            flutter build apk \
+              --debug \
+              --target lib/main.dart \
+              --target-platform android-arm64 \
+              --no-pub
           else
-            flutter build apk --release --no-pub --target-platform android-arm64 --no-tree-shake-icons --no-shrink
+            flutter build apk \
+              --release \
+              --target lib/main.dart \
+              --target-platform android-arm64 \
+              --no-pub
           fi
 
       - name: Locate APK
+        shell: bash
         run: |
-          APK_PATH=$(find "$PROJECT_ROOT" -type f -name "app-$BUILD_TYPE.apk" -path "*/flutter-apk/*" | head -n 1)
-          [ -z "$APK_PATH" ] && { echo "::error::APK tidak ditemukan"; exit 1; }
+          set -euo pipefail
+
+          EXPECTED="$PROJECT_ROOT/build/app/outputs/flutter-apk/app-$BUILD_TYPE.apk"
+
+          if [[ -f "$EXPECTED" ]]; then
+            APK_PATH="$EXPECTED"
+          else
+            APK_PATH=$(find "$PROJECT_ROOT/build" \
+              -type f \
+              -name "app-$BUILD_TYPE.apk" \
+              -print -quit)
+          fi
+
+          if [[ -z "$APK_PATH" || ! -f "$APK_PATH" ]]; then
+            echo "::error::APK tidak ditemukan"
+
+            find "$PROJECT_ROOT/build" \
+              -type f -name "*.apk" -print || true
+
+            exit 1
+          fi
+
           echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
 
-      - name: Upload Artifact
+          echo "=== APK DITEMUKAN ==="
+          ls -lh "$APK_PATH"
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.event.inputs.jobId }}
           path: ${{ env.APK_PATH }}
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+      - name: Build Diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          echo "=== BUILD DIAGNOSTICS ==="
+
+          if [[ -n "${PROJECT_ROOT:-}" ]]; then
+            echo "Project root: $PROJECT_ROOT"
+
+            if [[ -f "$PROJECT_ROOT/android/gradle/wrapper/gradle-wrapper.properties" ]]; then
+              cat "$PROJECT_ROOT/android/gradle/wrapper/gradle-wrapper.properties"
+            fi
+          fi
+
+          echo "=== FLUTTER ==="
+          flutter --version || true
+
+          echo "=== DART ==="
+          dart --version || true

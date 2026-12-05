@@ -1,4 +1,5 @@
 name: Build Flutter APK (Fallback Worker)
+run-name: "build-${{ github.event.inputs.jobId }}"
 
 on:
   workflow_dispatch:
@@ -19,6 +20,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -33,70 +35,66 @@ jobs:
           channel: 'stable'
           cache: true
 
+      - name: Prepare Project
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        run: |
+          set -e
+          echo "$PAYLOAD" > payload.json
+          ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
+          TAG=$(jq -r '.tag // empty' payload.json)
+          BUILD_TYPE=$(jq -r '.buildType // "release"' payload.json)
+          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+          [ -z "$ASSET_URL" ] && { echo "::error::Tidak ada url di payload"; exit 1; }
+          mkdir -p project
+          if ! curl -fsSL -o project.zip "$ASSET_URL"; then
+            gh release download "$TAG" --pattern "*.zip" --output project.zip --clobber
+          fi
+          unzip -q project.zip -d project
+          PUBSPEC=$(find project -maxdepth 5 -type f -name pubspec.yaml | head -n 1)
+          [ -z "$PUBSPEC" ] && { echo "::error::pubspec.yaml tidak ditemukan"; exit 1; }
+          echo "PROJECT_ROOT=$(dirname "$PUBSPEC")" >> "$GITHUB_ENV"
+
       - name: Cache Gradle
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ github.run_id }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('project/**/pubspec.lock', 'project/**/gradle-wrapper.properties', 'project/**/*.gradle', 'project/**/*.gradle.kts') }}
           restore-keys: |
             gradle-${{ runner.os }}-
 
-      - name: Prepare Project
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PAYLOAD: ${{ github.event.inputs.payload }}
+      - name: Tune Gradle
         run: |
-          set -e
-          echo "$PAYLOAD" > payload.json
-          cat payload.json
-          ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
-          TAG=$(jq -r '.tag // empty' payload.json)
-          BUILD_TYPE=$(jq -r '.buildType // "release"' payload.json)
-          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
-          if [ -z "$ASSET_URL" ]; then
-            echo "::error::Tidak ada url di payload"
-            exit 1
-          fi
-          rm -rf project project.zip
-          mkdir -p project
-          if ! curl -fL -o project.zip "$ASSET_URL"; then
-            echo "curl gagal (repo private?), coba lewat gh release download"
-            gh release download "$TAG" --pattern "*.zip" --output project.zip --clobber
-          fi
-          unzip -q project.zip -d project
-          PUBSPEC=$(find project -maxdepth 5 -type f -name pubspec.yaml | head -n 1)
-          if [ -z "$PUBSPEC" ]; then
-            echo "::error::pubspec.yaml tidak ditemukan di dalam ZIP"
-            find project -maxdepth 3
-            exit 1
-          fi
-          echo "PROJECT_ROOT=$(dirname "$PUBSPEC")" >> "$GITHUB_ENV"
+          GP="$PROJECT_ROOT/android/gradle.properties"
+          mkdir -p "$PROJECT_ROOT/android"
+          echo "" >> "$GP"
+          cat >> "$GP" <<'EOF'
+          org.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          org.gradle.vfs.watch=false
+          kotlin.incremental=false
+          EOF
 
       - name: Build APK
-        env:
-          GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Dorg.gradle.caching=true"
         run: |
           set -e
           cd "$PROJECT_ROOT"
+          flutter config --no-analytics >/dev/null
           flutter pub get
           if [ "$BUILD_TYPE" = "debug" ]; then
-            flutter build apk --debug --target-platform android-arm64
+            flutter build apk --debug --no-pub --target-platform android-arm64
           else
-            flutter build apk --release --target-platform android-arm64
+            flutter build apk --release --no-pub --target-platform android-arm64 --no-tree-shake-icons --no-shrink
           fi
 
       - name: Locate APK
         run: |
-          set -e
           APK_PATH=$(find "$PROJECT_ROOT" -type f -name "app-$BUILD_TYPE.apk" -path "*/flutter-apk/*" | head -n 1)
-          if [ -z "$APK_PATH" ]; then
-            echo "::error::APK tidak ditemukan setelah build"
-            find "$PROJECT_ROOT/build" -maxdepth 5 2>/dev/null || true
-            exit 1
-          fi
+          [ -z "$APK_PATH" ] && { echo "::error::APK tidak ditemukan"; exit 1; }
           echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
 
       - name: Upload Artifact

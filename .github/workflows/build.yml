@@ -1,5 +1,5 @@
 
-name: Build Flutter APK (Stable Base)
+name: Build Flutter APK
 
 run-name: "build-${{ github.event.inputs.jobId }}"
 
@@ -15,7 +15,7 @@ on:
         required: true
         type: string
       payload:
-        description: "Build Payload (JSON)"
+        description: "Build Payload JSON"
         required: true
         type: string
 
@@ -29,7 +29,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Repository
@@ -49,11 +49,12 @@ jobs:
           cache: true
 
       - name: Verify Environment
+        shell: bash
         run: |
+          set -euo pipefail
+          java -version
           flutter --version
           dart --version
-          java -version
-          free -h
 
       - name: Prepare Project
         shell: bash
@@ -63,179 +64,150 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p download project
+          mkdir -p project
+          echo "$PAYLOAD" > /tmp/build-payload.json
 
-          printf '%s' "$PAYLOAD" > payload.json
+          ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' /tmp/build-payload.json)
+          TAG=$(jq -r '.tag // empty' /tmp/build-payload.json)
+          BUILD_TYPE=$(jq -r '.buildType // "release"' /tmp/build-payload.json)
 
-          jq -e 'type == "object"' payload.json >/dev/null
-
-          ASSET_URL="$(jq -r '.zipAssetUrl // .url // empty' payload.json)"
-          TAG="$(jq -r '.tag // empty' payload.json)"
-          BUILD_TYPE="$(jq -r '.buildType // "release" | ascii_downcase' payload.json)"
-
-          if [[ "$BUILD_TYPE" != "release" && "$BUILD_TYPE" != "debug" ]]; then
-            echo "ERROR: Invalid build type."
+          if [[ "$BUILD_TYPE" != "release" && "$BUILD_TYPE" != "debug" && "$BUILD_TYPE" != "profile" ]]; then
+            echo "Invalid buildType: $BUILD_TYPE"
             exit 1
           fi
 
-          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
-
-          ZIP_FILE="download/project.zip"
-
           if [[ -n "$ASSET_URL" ]]; then
-            curl -fL --retry 3 --connect-timeout 30 \
-              "$ASSET_URL" -o "$ZIP_FILE" || rm -f "$ZIP_FILE"
-          fi
-
-          if [[ ! -s "$ZIP_FILE" ]]; then
-            if [[ -z "$TAG" ]]; then
-              echo "ERROR: ZIP download failed and release tag is missing."
-              exit 1
-            fi
-
+            curl -fL --retry 3 "$ASSET_URL" -o /tmp/project.zip
+          elif [[ -n "$TAG" ]]; then
             gh release download "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
               --pattern "*.zip" \
-              --dir download
-
-            FOUND_ZIP="$(find download -maxdepth 1 -type f -name '*.zip' ! -name 'project.zip' | head -n 1)"
-
-            if [[ -z "$FOUND_ZIP" ]]; then
-              echo "ERROR: ZIP not found."
-              exit 1
-            fi
-
-            cp "$FOUND_ZIP" "$ZIP_FILE"
+              --dir /tmp
+            ZIP_FILE=$(find /tmp -maxdepth 1 -type f -name "*.zip" -print -quit)
+            test -n "$ZIP_FILE"
+            cp "$ZIP_FILE" /tmp/project.zip
+          else
+            echo "Payload must contain zipAssetUrl, url, or tag."
+            exit 1
           fi
 
-          unzip -t "$ZIP_FILE"
-          unzip -oq "$ZIP_FILE" -d project
+          unzip -q /tmp/project.zip -d project
 
-          mapfile -t MAIN_FILES < <(
-            find project -type f -path '*/lib/main.dart' \
-              -not -path '*/.dart_tool/*' | sort
-          )
+          MAIN_FILE=$(find project -type f -path "*/lib/main.dart" -print -quit)
 
-          PROJECT_ROOT=""
+          if [[ -z "$MAIN_FILE" ]]; then
+            echo "Flutter lib/main.dart not found."
+            exit 1
+          fi
 
-          for MAIN_FILE in "${MAIN_FILES[@]}"; do
-            CANDIDATE="${MAIN_FILE%/lib/main.dart}"
+          PROJECT_ROOT="${MAIN_FILE%/lib/main.dart}"
 
-            if [[ -f "$CANDIDATE/pubspec.yaml" && \
-                  -f "$CANDIDATE/android/gradlew" && \
-                  -d "$CANDIDATE/android/app" ]]; then
-              PROJECT_ROOT="$CANDIDATE"
-              break
-            fi
-          done
+          if [[ ! -f "$PROJECT_ROOT/pubspec.yaml" ]]; then
+            echo "pubspec.yaml not found."
+            exit 1
+          fi
 
-          if [[ -z "$PROJECT_ROOT" ]]; then
-            echo "ERROR: Flutter base project not found."
+          if [[ ! -f "$PROJECT_ROOT/android/settings.gradle.kts" ]]; then
+            echo "android/settings.gradle.kts not found."
+            exit 1
+          fi
+
+          if [[ ! -f "$PROJECT_ROOT/android/app/build.gradle.kts" ]]; then
+            echo "android/app/build.gradle.kts not found."
             exit 1
           fi
 
           echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
 
-          echo "Selected project:"
-          echo "$PROJECT_ROOT"
-
-          ls -la "$PROJECT_ROOT"
+          echo "Flutter project: $PROJECT_ROOT"
+          echo "Build type: $BUILD_TYPE"
 
       - name: Verify Base Configuration
         shell: bash
+        working-directory: ${{ env.PROJECT_ROOT }}
         run: |
           set -euo pipefail
 
-          cd "$PROJECT_ROOT"
-
           test -f pubspec.yaml
           test -f lib/main.dart
-          test -f android/settings.gradle.kts
-          test -f android/app/build.gradle.kts
           test -f android/gradle/wrapper/gradle-wrapper.properties
           test -f android/gradle.properties
+          test -f android/settings.gradle.kts
+          test -f android/app/build.gradle.kts
 
-          echo "Flutter version:"
-          flutter --version
-
-          echo "Gradle wrapper:"
+          echo "Gradle wrapper configuration:"
           cat android/gradle/wrapper/gradle-wrapper.properties
 
           echo "Gradle properties:"
           cat android/gradle.properties
 
-          echo "Android settings:"
-          cat android/settings.gradle.kts
-
-      - name: Prepare Gradle
+      - name: Clean Flutter Project
         shell: bash
+        working-directory: ${{ env.PROJECT_ROOT }}
         run: |
           set -euo pipefail
 
-          cd "$PROJECT_ROOT/android"
+          flutter config --no-analytics
+          flutter clean
 
-          chmod +x gradlew
-
-          ./gradlew --stop || true
-
-          echo "Checking Gradle version..."
-          ./gradlew --version
+          rm -rf .dart_tool
+          rm -f .flutter-plugins
+          rm -f .flutter-plugins-dependencies
 
       - name: Resolve Dependencies
         shell: bash
+        working-directory: ${{ env.PROJECT_ROOT }}
         run: |
           set -euo pipefail
 
-          cd "$PROJECT_ROOT"
-
-          flutter config --no-analytics
           flutter pub get
+
+      - name: Verify Gradle
+        shell: bash
+        working-directory: ${{ env.PROJECT_ROOT }}/android
+        run: |
+          set -euo pipefail
+
+          chmod +x gradlew
+          ./gradlew --stop || true
+          ./gradlew --version
 
       - name: Build APK
         shell: bash
+        working-directory: ${{ env.PROJECT_ROOT }}
         run: |
           set -euo pipefail
 
-          cd "$PROJECT_ROOT"
-
-          echo "Building Flutter APK..."
-          echo "Build type: $BUILD_TYPE"
-
           flutter build apk \
-            --"$BUILD_TYPE" \
+            --${BUILD_TYPE} \
             --target lib/main.dart \
             --target-platform android-arm64 \
             --no-pub
 
       - name: Locate APK
         shell: bash
+        working-directory: ${{ env.PROJECT_ROOT }}
         run: |
           set -euo pipefail
 
-          cd "$PROJECT_ROOT"
-
-          APK_PATH="build/app/outputs/flutter-apk/app-$BUILD_TYPE.apk"
+          APK_PATH="build/app/outputs/flutter-apk/app-${BUILD_TYPE}.apk"
 
           if [[ ! -f "$APK_PATH" ]]; then
-            APK_PATH="$(find build -type f \
-              -name "app-$BUILD_TYPE.apk" | head -n 1)"
-          fi
-
-          if [[ -z "$APK_PATH" || ! -f "$APK_PATH" ]]; then
-            echo "ERROR: APK not found."
-            find build -type f -name '*.apk' -print || true
+            echo "APK not found at expected path."
+            find build/app/outputs -type f -name "*.apk" || true
             exit 1
           fi
 
-          echo "APK_PATH=$PROJECT_ROOT/$APK_PATH" >> "$GITHUB_ENV"
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/output/app-${BUILD_TYPE}.apk"
 
-          ls -lh "$APK_PATH"
+          ls -lh "$GITHUB_WORKSPACE/output/"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.event.inputs.jobId }}
-          path: ${{ env.APK_PATH }}
+          path: output/*.apk
           if-no-files-found: error
           retention-days: 7
 
@@ -247,25 +219,22 @@ jobs:
 
           flutter --version || true
           java -version || true
-          free -h || true
-          df -h || true
 
-          if [[ -n "${PROJECT_ROOT:-}" ]]; then
-            echo "Gradle properties:"
-            cat "$PROJECT_ROOT/android/gradle.properties" || true
-
-            echo "Gradle wrapper:"
-            cat "$PROJECT_ROOT/android/gradle/wrapper/gradle-wrapper.properties" || true
-
-            echo "Android settings:"
-            cat "$PROJECT_ROOT/android/settings.gradle.kts" || true
-
-            echo "App Gradle:"
-            cat "$PROJECT_ROOT/android/app/build.gradle.kts" || true
-
-            echo "Gradle daemon status:"
+          if [[ -n "${PROJECT_ROOT:-}" && -d "$PROJECT_ROOT/android" ]]; then
             cd "$PROJECT_ROOT/android"
+
+            echo "========== GRADLE WRAPPER =========="
+            cat gradle/wrapper/gradle-wrapper.properties || true
+
+            echo "========== GRADLE PROPERTIES =========="
+            cat gradle.properties || true
+
+            echo "========== GRADLE DAEMONS =========="
             ./gradlew --status || true
           fi
 
-          echo "========== END DIAGNOSTICS =========="
+          echo "========== DISK SPACE =========="
+          df -h || true
+
+          echo "========== MEMORY =========="
+          free -h || true

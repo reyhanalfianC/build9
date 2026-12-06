@@ -1,18 +1,16 @@
 
-name: Build Flutter APK
-
-run-name: "build-${{ github.event.inputs.jobId }}"
+name: Flutter APK Builder
 
 on:
   workflow_dispatch:
     inputs:
       jobId:
-        description: "Job ID from Bot"
+        description: "Build Job ID"
         required: true
         type: string
       userId:
         description: "User ID"
-        required: true
+        required: false
         type: string
       payload:
         description: "Build Payload JSON"
@@ -23,16 +21,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: flutter-build-${{ github.event.inputs.jobId }}
+  group: flutter-build-${{ inputs.jobId }}
   cancel-in-progress: false
 
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout Workflow
         uses: actions/checkout@v4
 
       - name: Setup Java
@@ -44,75 +43,73 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.50.2"
           channel: stable
+          flutter-version: "3.50.2"
           cache: true
-
-      - name: Verify Environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          java -version
-          flutter --version
-          dart --version
 
       - name: Prepare Project
         shell: bash
         env:
-          PAYLOAD: ${{ github.event.inputs.payload }}
-          GH_TOKEN: ${{ github.token }}
+          PAYLOAD: ${{ inputs.payload }}
         run: |
           set -euo pipefail
 
+          echo "Parsing build payload..."
+
+          ZIP_URL=$(python3 -c 'import json,os; d=json.loads(os.environ["PAYLOAD"]); print(d.get("zipAssetUrl") or d.get("url") or "")')
+          RELEASE_TAG=$(python3 -c 'import json,os; d=json.loads(os.environ["PAYLOAD"]); print(d.get("tag") or "")')
+          BUILD_TYPE=$(python3 -c 'import json,os; d=json.loads(os.environ["PAYLOAD"]); print(d.get("buildType") or "release")')
+
+          case "$BUILD_TYPE" in
+            release|debug|profile) ;;
+            *)
+              echo "Invalid build type: $BUILD_TYPE"
+              exit 1
+              ;;
+          esac
+
           mkdir -p project
-          echo "$PAYLOAD" > /tmp/build-payload.json
 
-          ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' /tmp/build-payload.json)
-          TAG=$(jq -r '.tag // empty' /tmp/build-payload.json)
-          BUILD_TYPE=$(jq -r '.buildType // "release"' /tmp/build-payload.json)
-
-          if [[ "$BUILD_TYPE" != "release" && "$BUILD_TYPE" != "debug" && "$BUILD_TYPE" != "profile" ]]; then
-            echo "Invalid buildType: $BUILD_TYPE"
+          if [[ -n "$ZIP_URL" ]]; then
+            echo "Downloading project ZIP..."
+            curl -fL --retry 3 --retry-delay 2 "$ZIP_URL" -o project.zip
+          elif [[ -n "$RELEASE_TAG" ]]; then
+            echo "Downloading GitHub release..."
+            python3 -c 'import json,os; print(json.loads(os.environ["PAYLOAD"]).get("url", ""))' >/dev/null
+            echo "Release tag provided, but no ZIP URL was provided."
+            echo "Please provide zipAssetUrl or url in payload."
             exit 1
-          fi
-
-          if [[ -n "$ASSET_URL" ]]; then
-            curl -fL --retry 3 "$ASSET_URL" -o /tmp/project.zip
-          elif [[ -n "$TAG" ]]; then
-            gh release download "$TAG" \
-              --pattern "*.zip" \
-              --dir /tmp
-            ZIP_FILE=$(find /tmp -maxdepth 1 -type f -name "*.zip" -print -quit)
-            test -n "$ZIP_FILE"
-            cp "$ZIP_FILE" /tmp/project.zip
           else
-            echo "Payload must contain zipAssetUrl, url, or tag."
+            echo "No project ZIP URL found in payload."
             exit 1
           fi
 
-          unzip -q /tmp/project.zip -d project
+          echo "Extracting project..."
+          unzip -q project.zip -d project
 
-          MAIN_FILE=$(find project -type f -path "*/lib/main.dart" -print -quit)
+          echo "Searching Flutter project root..."
 
-          if [[ -z "$MAIN_FILE" ]]; then
-            echo "Flutter lib/main.dart not found."
-            exit 1
-          fi
+          PROJECT_ROOT=""
 
-          PROJECT_ROOT="${MAIN_FILE%/lib/main.dart}"
+          while IFS= read -r PUBSPEC; do
+            CANDIDATE="${PUBSPEC%/pubspec.yaml}"
 
-          if [[ ! -f "$PROJECT_ROOT/pubspec.yaml" ]]; then
-            echo "pubspec.yaml not found."
-            exit 1
-          fi
+            [[ -f "$CANDIDATE/lib/main.dart" ]] || continue
 
-          if [[ ! -f "$PROJECT_ROOT/android/settings.gradle.kts" ]]; then
-            echo "android/settings.gradle.kts not found."
-            exit 1
-          fi
+            [[ -f "$CANDIDATE/android/settings.gradle.kts" || \
+               -f "$CANDIDATE/android/settings.gradle" ]] || continue
 
-          if [[ ! -f "$PROJECT_ROOT/android/app/build.gradle.kts" ]]; then
-            echo "android/app/build.gradle.kts not found."
+            [[ -f "$CANDIDATE/android/app/build.gradle.kts" || \
+               -f "$CANDIDATE/android/app/build.gradle" ]] || continue
+
+            PROJECT_ROOT="$CANDIDATE"
+            break
+          done < <(find project -type f -name pubspec.yaml -print)
+
+          if [[ -z "$PROJECT_ROOT" ]]; then
+            echo "Flutter project root not found."
+            echo "Extracted ZIP structure:"
+            find project -maxdepth 6 -type f | head -200
             exit 1
           fi
 
@@ -122,119 +119,42 @@ jobs:
           echo "Flutter project: $PROJECT_ROOT"
           echo "Build type: $BUILD_TYPE"
 
-      - name: Verify Base Configuration
-        shell: bash
+      - name: Flutter Doctor
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter doctor -v
+
+      - name: Clean Project
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter clean
+
+      - name: Get Dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter pub get
+
+      - name: Check Flutter Configuration
         working-directory: ${{ env.PROJECT_ROOT }}
         run: |
-          set -euo pipefail
-
-          test -f pubspec.yaml
-          test -f lib/main.dart
-          test -f android/gradle/wrapper/gradle-wrapper.properties
-          test -f android/gradle.properties
-          test -f android/settings.gradle.kts
-          test -f android/app/build.gradle.kts
-
-          echo "Gradle wrapper configuration:"
-          cat android/gradle/wrapper/gradle-wrapper.properties
-
-          echo "Gradle properties:"
-          cat android/gradle.properties
-
-      - name: Clean Flutter Project
-        shell: bash
-        working-directory: ${{ env.PROJECT_ROOT }}
-        run: |
-          set -euo pipefail
-
-          flutter config --no-analytics
-          flutter clean
-
-          rm -rf .dart_tool
-          rm -f .flutter-plugins
-          rm -f .flutter-plugins-dependencies
-
-      - name: Resolve Dependencies
-        shell: bash
-        working-directory: ${{ env.PROJECT_ROOT }}
-        run: |
-          set -euo pipefail
-
-          flutter pub get
-
-      - name: Verify Gradle
-        shell: bash
-        working-directory: ${{ env.PROJECT_ROOT }}/android
-        run: |
-          set -euo pipefail
-
-          chmod +x gradlew
-          ./gradlew --stop || true
+          echo "Flutter version:"
+          flutter --version
+          echo "Dart version:"
+          dart --version
+          echo "Gradle wrapper:"
+          cd android
           ./gradlew --version
 
       - name: Build APK
-        shell: bash
         working-directory: ${{ env.PROJECT_ROOT }}
         run: |
-          set -euo pipefail
-
           flutter build apk \
-            --${BUILD_TYPE} \
+            --$BUILD_TYPE \
             --target lib/main.dart \
             --target-platform android-arm64 \
             --no-pub
 
-      - name: Locate APK
-        shell: bash
-        working-directory: ${{ env.PROJECT_ROOT }}
-        run: |
-          set -euo pipefail
-
-          APK_PATH="build/app/outputs/flutter-apk/app-${BUILD_TYPE}.apk"
-
-          if [[ ! -f "$APK_PATH" ]]; then
-            echo "APK not found at expected path."
-            find build/app/outputs -type f -name "*.apk" || true
-            exit 1
-          fi
-
-          mkdir -p "$GITHUB_WORKSPACE/output"
-          cp "$APK_PATH" "$GITHUB_WORKSPACE/output/app-${BUILD_TYPE}.apk"
-
-          ls -lh "$GITHUB_WORKSPACE/output/"
-
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ github.event.inputs.jobId }}
-          path: output/*.apk
+          name: vorlex-${{ inputs.jobId }}-${{ github.run_number }}
+          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
           retention-days: 7
-
-      - name: Build Diagnostics
-        if: failure()
-        shell: bash
-        run: |
-          echo "========== BUILD DIAGNOSTICS =========="
-
-          flutter --version || true
-          java -version || true
-
-          if [[ -n "${PROJECT_ROOT:-}" && -d "$PROJECT_ROOT/android" ]]; then
-            cd "$PROJECT_ROOT/android"
-
-            echo "========== GRADLE WRAPPER =========="
-            cat gradle/wrapper/gradle-wrapper.properties || true
-
-            echo "========== GRADLE PROPERTIES =========="
-            cat gradle.properties || true
-
-            echo "========== GRADLE DAEMONS =========="
-            ./gradlew --status || true
-          fi
-
-          echo "========== DISK SPACE =========="
-          df -h || true
-
-          echo "========== MEMORY =========="
-          free -h || true
